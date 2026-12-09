@@ -140,7 +140,10 @@ def parse_proposal(payload):
 
     for line in payload.splitlines():
         if line.strip().casefold().startswith("отклонение имр:"):
-            vals = re.findall(r"[+−-]\s*\d+[.,]\d+", line)
+            vals = re.findall(
+                r"[+−–—-]\s*\d+[.,]\d+",
+                line
+            )
 
             if len(vals) >= 2:
                 out["imr_plus"] = vals[0].replace(" ", "")
@@ -226,18 +229,74 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- РАСЧЁТ КОРРЕКТИРОВКИ ----------------
 
-def parse_decimal(value):
-    match = re.search(
-        r"[-+]?\s*\d+(?:[.,]\d+)?",
+def normalize_numeric_text(value):
+    """
+    Приводит разные варианты знаков к обычному виду.
+    Например: −0,07 -> -0.07
+    """
+
+    return (
         str(value)
+        .replace("−", "-")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("﹣", "-")
+        .replace("＋", "+")
+        .replace(",", ".")
+    )
+
+
+def parse_decimal(value):
+    normalized = normalize_numeric_text(value)
+
+    match = re.search(
+        r"[-+]?\s*\d+(?:\.\d+)?",
+        normalized
     )
 
     if not match:
         raise ValueError("Некорректное число")
 
     return Decimal(
-        match.group(0).replace(" ", "").replace(",", ".")
+        match.group(0).replace(" ", "")
     )
+
+
+def parse_two_measurements(text):
+    """
+    Распознаёт ровно два показания.
+    Поддерживает:
+    -0,07 / -0,11
+    +0.02 / -0.04
+    −0,07 – −0,11
+    """
+
+    normalized = normalize_numeric_text(text)
+
+    values = re.findall(
+        r"(?<![\d.,])[-+]?\s*\d+(?:\.\d+)?(?![\d.,])",
+        normalized
+    )
+
+    log.info(
+        "CALCULATOR INPUT: %r | PARSED VALUES: %s",
+        text,
+        values
+    )
+
+    if len(values) != 2:
+        raise ValueError(
+            f"Нужно ровно два показания. Распознано: {len(values)}"
+        )
+
+    numbers = []
+
+    for value in values:
+        cleaned = value.replace(" ", "")
+        number = Decimal(cleaned)
+        numbers.append(number)
+
+    return numbers[0], numbers[1]
 
 
 def fmt_mm(value):
@@ -299,7 +358,7 @@ async def ask_correction_range(message, context, detail_id):
         "Теперь введи минимальное и максимальное "
         "показания прибора за полный оборот.\n\n"
         "Пример:\n"
-        "<code>+0,140 / +0,180</code>",
+        "<code>-0,060 / -0,110</code>",
         parse_mode="HTML",
         reply_markup=correction_keyboard()
     )
@@ -307,29 +366,11 @@ async def ask_correction_range(message, context, detail_id):
 
 async def calculate_correction(update, context, text):
     try:
-        # Поддержка разных вариантов знака минус
-        text = (
-            text.replace("−", "-")
-            .replace("–", "-")
-        )
+        # Распознаём два числа, включая отрицательные сотые.
+        first, second = parse_two_measurements(text)
 
-        values = re.findall(
-            r"[-+]?\s*\d+(?:[.,]\d+)?",
-            text
-        )
-
-        if len(values) != 2:
-            raise ValueError("Нужно два показания")
-
-        numbers = [
-            Decimal(
-                v.replace(" ", "").replace(",", ".")
-            )
-            for v in values
-        ]
-
-        # Автоматически определяем минимум и максимум
-        minimum, maximum = sorted(numbers)
+        # Автоматически определяем минимум и максимум.
+        minimum, maximum = sorted([first, second])
 
         lower = Decimal(context.user_data["calc_lower"])
         upper = Decimal(context.user_data["calc_upper"])
@@ -337,24 +378,28 @@ async def calculate_correction(update, context, text):
         if lower >= upper:
             raise ValueError("Некорректный допуск")
 
-        # Центр допуска
+        # Центр допуска.
         target = (lower + upper) / Decimal("2")
 
-        # Центр фактического диапазона ИМР
+        # Центр фактического диапазона ИМР.
         current_center = (minimum + maximum) / Decimal("2")
 
-        # Смещение, необходимое для показаний ИМР
+        # Разница между текущим центром ИМР и центром допуска.
+        delta = current_center - target
+
+        # Величина корректировки программы.
+        program_correction = delta
+
+        # Прогнозируемое смещение показаний ИМР.
+        # Оно противоположно изменению размера в программе.
         imr_shift = target - current_center
 
-        # Корректировка размера в программе станка
-        # имеет противоположное направление
-        program_correction = -imr_shift
-
-        # Прогноз показаний ИМР после корректировки
         new_minimum = minimum + imr_shift
         new_maximum = maximum + imr_shift
 
-        # Определяем команду для оператора
+        # Направление по контрольным примерам пользователя:
+        # текущий центр ниже целевого -> ОТНЯТЬ;
+        # текущий центр выше целевого -> ДОБАВИТЬ.
         if program_correction > 0:
             action = (
                 f"➕ <b>ДОБАВИТЬ "
@@ -386,14 +431,16 @@ async def calculate_correction(update, context, text):
             f"Центр допуска: <b>{fmt_mm(target)} мм</b>\n\n"
 
             "📊 <b>ТЕКУЩИЕ ПОКАЗАНИЯ</b>\n"
+            f"Первое показание: {fmt_mm(first)} мм\n"
+            f"Второе показание: {fmt_mm(second)} мм\n"
             f"Минимум: {fmt_mm(minimum)} мм\n"
             f"Максимум: {fmt_mm(maximum)} мм\n"
             f"Центр диапазона: {fmt_mm(current_center)} мм\n\n"
 
             "🔧 <b>КОРРЕКТИРОВКА ПРОГРАММЫ</b>\n"
             f"Величина: <b>{fmt_mm(abs(program_correction))} мм</b>\n"
-            f"В сотках: {fmt_mm(abs(program_correction) * 100)}\n"
-            f"В десятых: {fmt_mm(abs(program_correction) * 10)}\n\n"
+            f"В сотых долях: {fmt_mm(abs(program_correction) * 100)}\n"
+            f"В десятых долях: {fmt_mm(abs(program_correction) * 10)}\n\n"
 
             "📈 <b>ПРОГНОЗ ПОСЛЕ КОРРЕКТИРОВКИ</b>\n"
             f"Минимум ИМР: {fmt_mm(new_minimum)} мм\n"
@@ -414,6 +461,18 @@ async def calculate_correction(update, context, text):
             parse_mode="HTML"
         )
 
+        log.info(
+            "CALCULATION: lower=%s upper=%s target=%s "
+            "minimum=%s maximum=%s center=%s delta=%s",
+            lower,
+            upper,
+            target,
+            minimum,
+            maximum,
+            current_center,
+            delta
+        )
+
         for key in (
             "calc_detail_id",
             "calc_lower",
@@ -421,11 +480,20 @@ async def calculate_correction(update, context, text):
         ):
             context.user_data.pop(key, None)
 
-    except (ValueError, InvalidOperation, KeyError):
+    except (ValueError, InvalidOperation, KeyError) as error:
+        log.warning(
+            "CALCULATOR ERROR: %s | INPUT: %r",
+            error,
+            text
+        )
+
         await update.message.reply_text(
             "⚠️ Не удалось распознать показания.\n\n"
-            "Введи два числа через /.\n"
-            "Например: <code>-0,060 / -0,110</code>",
+            "Введи ровно два числа через /.\n"
+            "Минус, плюс и сотые доли поддерживаются.\n\n"
+            "Например:\n"
+            "<code>-0,07 / -0,11</code>\n"
+            "<code>+0,02 / -0,04</code>",
             parse_mode="HTML"
         )
 
@@ -438,12 +506,12 @@ async def search_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = update.message.text.strip()
 
-    # Пользователь вводит показания прибора
+    # Пользователь вводит показания прибора.
     if "calc_detail_id" in context.user_data:
         await calculate_correction(update, context, text)
         return
 
-    # Пользователь выбирает деталь для расчёта
+    # Пользователь выбирает деталь для расчёта.
     if context.user_data.pop("await_calc_detail", False):
         matches = get_matches(text)
 
@@ -535,7 +603,7 @@ async def search_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         return
 
-    # Предложение новой детали
+    # Предложение новой детали.
     if context.user_data.pop("await_proposal", False):
         uid = update.effective_user.id
         username = update.effective_user.username or ""
@@ -581,7 +649,7 @@ async def search_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Обычный поиск
+    # Обычный поиск.
     with db() as c:
         c.execute(
             "INSERT INTO searches(user_id,query,created_at) VALUES(?,?,?)",
@@ -640,7 +708,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     data = q.data.split(":")
 
-    # Отмена расчёта
+    # Отмена расчёта.
     if data[0] == "calc_cancel":
         for key in (
             "calc_detail_id",
@@ -653,7 +721,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text("❌ Расчёт отменён.")
         return
 
-    # Выбор детали для расчёта
+    # Выбор детали для расчёта.
     if data[0] == "calc_detail":
         await ask_correction_range(
             q.message,
@@ -662,7 +730,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Обычная карточка детали
+    # Обычная карточка детали.
     if data[0] == "detail":
         with db() as c:
             r = c.execute(
@@ -684,7 +752,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=kb
             )
 
-    # Избранное
+    # Избранное.
     elif data[0] == "fav" and data[1] == "add":
         with db() as c:
             c.execute(
@@ -694,7 +762,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await q.message.reply_text("⭐ Добавлено в избранное.")
 
-    # Предложения деталей
+    # Предложения деталей.
     elif data[0] == "proposal" and q.from_user.id in ADMIN_IDS:
         pid = int(data[2])
 
@@ -737,7 +805,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "НОМЕР | ДОПУСК | ИМР+ | ИМР- | ЗА ОБОРОТ | НА 1 ЗУБЕ"
                 )
 
-    # Панель администратора
+    # Панель администратора.
     elif data[0] == "admin" and q.from_user.id in ADMIN_IDS:
 
         if data[1] == "add":
