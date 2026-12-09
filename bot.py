@@ -194,7 +194,7 @@ def main_keyboard(user_id):
             KeyboardButton("🕘 История")
         ],
         [
-            KeyboardButton("🔥 ТЕСТ НОВОЙ ВЕРСИИ")
+            KeyboardButton("🎯 Расчёт корректировки")
         ]
     ]
 
