@@ -32,6 +32,7 @@ logging.basicConfig(
 
 log = logging.getLogger(__name__)
 
+
 # ---------------- БАЗА ДАННЫХ ----------------
 
 def db():
@@ -306,6 +307,12 @@ async def ask_correction_range(message, context, detail_id):
 
 async def calculate_correction(update, context, text):
     try:
+        # Поддержка разных вариантов знака минус
+        text = (
+            text.replace("−", "-")
+            .replace("–", "-")
+        )
+
         values = re.findall(
             r"[-+]?\s*\d+(?:[.,]\d+)?",
             text
@@ -314,41 +321,62 @@ async def calculate_correction(update, context, text):
         if len(values) != 2:
             raise ValueError("Нужно два показания")
 
-        minimum = Decimal(
-            values[0].replace(" ", "").replace(",", ".")
-        )
+        numbers = [
+            Decimal(
+                v.replace(" ", "").replace(",", ".")
+            )
+            for v in values
+        ]
 
-        maximum = Decimal(
-            values[1].replace(" ", "").replace(",", ".")
-        )
-
-        if minimum > maximum:
-            raise ValueError("Минимум больше максимума")
+        # Автоматически определяем минимум и максимум
+        minimum, maximum = sorted(numbers)
 
         lower = Decimal(context.user_data["calc_lower"])
         upper = Decimal(context.user_data["calc_upper"])
 
+        if lower >= upper:
+            raise ValueError("Некорректный допуск")
+
         # Центр допуска
         target = (lower + upper) / Decimal("2")
 
-        # Центр фактического диапазона
+        # Центр фактического диапазона ИМР
         current_center = (minimum + maximum) / Decimal("2")
 
-        # Расчётное смещение
-        correction = target - current_center
+        # Смещение, необходимое для показаний ИМР
+        imr_shift = target - current_center
 
-        # Прогноз после смещения всего диапазона
-        new_minimum = minimum + correction
-        new_maximum = maximum + correction
+        # Корректировка размера в программе станка
+        # имеет противоположное направление
+        program_correction = -imr_shift
 
-        if correction > 0:
-            direction = "СМЕСТИТЬ В ПОЛОЖИТЕЛЬНУЮ СТОРОНУ"
-        elif correction < 0:
-            direction = "СМЕСТИТЬ В ОТРИЦАТЕЛЬНУЮ СТОРОНУ"
+        # Прогноз показаний ИМР после корректировки
+        new_minimum = minimum + imr_shift
+        new_maximum = maximum + imr_shift
+
+        # Определяем команду для оператора
+        if program_correction > 0:
+            action = (
+                f"➕ <b>ДОБАВИТЬ "
+                f"{fmt_mm(abs(program_correction))} мм "
+                f"К РАЗМЕРУ</b>"
+            )
+
+        elif program_correction < 0:
+            action = (
+                f"➖ <b>ОТНЯТЬ "
+                f"{fmt_mm(abs(program_correction))} мм "
+                f"ОТ РАЗМЕРА</b>"
+            )
+
         else:
-            direction = "КОРРЕКТИРОВКА НЕ ТРЕБУЕТСЯ"
+            action = (
+                "✅ <b>КОРРЕКТИРОВКА НЕ ТРЕБУЕТСЯ</b>"
+            )
 
         await update.message.reply_text(
+            f"{action}\n\n"
+
             "🎯 <b>РЕЗУЛЬТАТ РАСЧЁТА</b>\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
 
@@ -362,22 +390,27 @@ async def calculate_correction(update, context, text):
             f"Максимум: {fmt_mm(maximum)} мм\n"
             f"Центр диапазона: {fmt_mm(current_center)} мм\n\n"
 
-            "🔧 <b>РАСЧЁТНОЕ СМЕЩЕНИЕ</b>\n"
-            f"{direction}\n\n"
-            f"<b>{fmt_mm(correction)} мм</b>\n"
-            f"В сотках: {fmt_mm(correction * 100)}\n"
-            f"В десятых: {fmt_mm(correction * 10)}\n\n"
+            "🔧 <b>КОРРЕКТИРОВКА ПРОГРАММЫ</b>\n"
+            f"Величина: <b>{fmt_mm(abs(program_correction))} мм</b>\n"
+            f"В сотках: {fmt_mm(abs(program_correction) * 100)}\n"
+            f"В десятых: {fmt_mm(abs(program_correction) * 10)}\n\n"
 
-            "📈 <b>ПРОГНОЗ ПОСЛЕ СМЕЩЕНИЯ</b>\n"
-            f"Минимум: {fmt_mm(new_minimum)} мм\n"
-            f"Максимум: {fmt_mm(new_maximum)} мм\n"
-            f"Центр: {fmt_mm(target)} мм\n"
+            "📈 <b>ПРОГНОЗ ПОСЛЕ КОРРЕКТИРОВКИ</b>\n"
+            f"Минимум ИМР: {fmt_mm(new_minimum)} мм\n"
+            f"Максимум ИМР: {fmt_mm(new_maximum)} мм\n"
+            f"Новый центр: {fmt_mm(target)} мм\n"
+
             "━━━━━━━━━━━━━━━━━━\n\n"
 
-            "⚠️ Прогноз предполагает, что весь диапазон "
-            "сместится целиком без изменения ширины.\n"
-            "Фактическое направление и величину перемещения "
-            "инструмента проверь на станке с учётом его кинематики.",
+            "ℹ️ Направление корректировки программы "
+            "противоположно направлению смещения показаний ИМР.\n"
+            "Прогноз предполагает, что весь диапазон "
+            "сместится целиком без изменения ширины.\n\n"
+
+            "⚠️ Перед внесением изменений проверь "
+            "направление и масштаб корректировки "
+            "на конкретном станке.",
+
             parse_mode="HTML"
         )
 
@@ -392,7 +425,7 @@ async def calculate_correction(update, context, text):
         await update.message.reply_text(
             "⚠️ Не удалось распознать показания.\n\n"
             "Введи два числа через /.\n"
-            "Например: <code>+0,140 / +0,180</code>",
+            "Например: <code>-0,060 / -0,110</code>",
             parse_mode="HTML"
         )
 
